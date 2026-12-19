@@ -42,9 +42,11 @@ def test_telemetry_counts_as_received_and_silence_grows():
     psu.start_telemetry(lambda d: None)
     try:
         psu._send(CMD_WRITE, REG_OUTPUT_STATE, b"\x01")      # no answer read: the telemetry thread gets the push
-        time.sleep(0.3)
+        deadline = time.monotonic() + 2.0
+        while psu.seconds_since_rx() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
         first = psu.seconds_since_rx()
-        assert first is not None and first < 0.3
+        assert first is not None and first < 0.2         # the push was just read
         time.sleep(0.3)
         assert psu.seconds_since_rx() >= first + 0.25
     finally:
