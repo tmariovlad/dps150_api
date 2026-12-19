@@ -6,7 +6,7 @@ its USB cable was replugged, while every write still "succeeded".
 """
 
 import time
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -49,6 +49,24 @@ def test_telemetry_counts_as_received_and_silence_grows():
         assert psu.seconds_since_rx() >= first + 0.25
     finally:
         psu.stop_telemetry()
+
+
+def _open_psu():
+    with patch("dps150.serial.Serial"):
+        psu = DPS150("COMX")
+    psu._ser = MagicMock(is_open=True)
+    psu._send_and_recv = MagicMock()
+    return psu
+
+
+def test_disconnect_says_whether_the_switch_off_was_written():
+    psu = _open_psu()
+    assert psu.disconnect() is True
+    psu = _open_psu()
+    psu.output_off = MagicMock(side_effect=PermissionError(13, "The device does not recognize the command."))
+    assert psu.disconnect() is False          # the port still gets closed
+    assert psu._ser is None
+    assert DPS150("COMX").disconnect() is None   # no port was open
 
 
 def test_connect_refuses_a_supply_that_says_nothing():

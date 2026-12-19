@@ -23,6 +23,7 @@ Or configure in Claude Code's MCP settings:
     }
 """
 
+import functools
 import json
 from typing import Optional
 
@@ -176,6 +177,25 @@ def _start_reporting(psu: DPS150) -> Optional[dict]:
     return out
 
 
+def _answers_on_lost_link(tool):
+    """A command that fails while the supply is silent answers with the error and link_lost.
+
+    With the USB cable pulled the port is gone and every write raises; the bare
+    exception would not say that the supply has been silent or what to check.
+    On a live link the exception propagates as before.
+    """
+    @functools.wraps(tool)
+    def wrapper(*args, **kwargs):
+        try:
+            return tool(*args, **kwargs)
+        except Exception as e:
+            reporter = _reporter
+            if reporter is None or reporter.link_lost() is None:
+                raise
+            return _reply({"error": f"{type(e).__name__}: {e}"})
+    return wrapper
+
+
 def _sweep_guard():
     """Sweep callback: False (stop) once the interlock switches the output off during this sweep."""
     reporter = _reporter
@@ -233,16 +253,32 @@ def disconnect() -> str:
         return json.dumps({"status": "already disconnected"})
 
     reporter, _reporter = _reporter, None
+    silent = None
     if reporter is not None:
         reporter.stop()
-    _psu.disconnect()
+        silent = reporter.link_lost()
+    written = _psu.disconnect()
     _psu = None
     if reporter is not None:
-        reporter.finish()
-    return json.dumps({"status": "disconnected", "output": "off"})
+        reporter.finish(switched_off=written is not False)
+
+    out: dict = {"status": "disconnected", "output": "off"}
+    if written is False:
+        out["output"] = "unknown"
+        out["error"] = ("the output-off command could not be written to the serial port; "
+                        "the output state is unknown: check the supply's display.")
+    elif silent is not None:
+        # the supply does not answer writes: on a silent link a written command may never have arrived
+        out["output"] = "unknown"
+        out["error"] = (f"the output-off command was written, but the supply has sent nothing for {silent:.1f} s, "
+                        "so it may not have arrived: check the supply's display.")
+    if silent is not None:
+        out["link_lost"] = {"silent_s": round(silent, 1), "action": LINK_LOST_ACTION}
+    return json.dumps(out)
 
 
 @mcp.tool()
+@_answers_on_lost_link
 def read_state() -> str:
     """Read the full state of the DPS-150.
 
@@ -285,6 +321,7 @@ def read_state() -> str:
 
 
 @mcp.tool()
+@_answers_on_lost_link
 def set_voltage(volts: float) -> str:
     """Set the voltage setpoint on the DPS-150.
 
@@ -301,6 +338,7 @@ def set_voltage(volts: float) -> str:
 
 
 @mcp.tool()
+@_answers_on_lost_link
 def set_current(amps: float) -> str:
     """Set the current limit on the DPS-150.
 
@@ -317,6 +355,7 @@ def set_current(amps: float) -> str:
 
 
 @mcp.tool()
+@_answers_on_lost_link
 def set_output(volts: float, amps: float) -> str:
     """Set voltage and current, then enable the output.
 
@@ -343,6 +382,7 @@ def set_output(volts: float, amps: float) -> str:
 
 
 @mcp.tool()
+@_answers_on_lost_link
 def output_on() -> str:
     """Enable the DPS-150 output.
 
@@ -360,6 +400,7 @@ def output_on() -> str:
 
 
 @mcp.tool()
+@_answers_on_lost_link
 def output_off() -> str:
     """Disable the DPS-150 output.
 
@@ -373,6 +414,7 @@ def output_off() -> str:
 
 
 @mcp.tool()
+@_answers_on_lost_link
 def set_ovp(volts: float) -> str:
     """Set the over-voltage protection threshold.
 
@@ -389,6 +431,7 @@ def set_ovp(volts: float) -> str:
 
 
 @mcp.tool()
+@_answers_on_lost_link
 def set_ocp(amps: float) -> str:
     """Set the over-current protection threshold.
 
@@ -405,6 +448,7 @@ def set_ocp(amps: float) -> str:
 
 
 @mcp.tool()
+@_answers_on_lost_link
 def set_opp(watts: float) -> str:
     """Set the over-power protection threshold.
 
@@ -421,6 +465,7 @@ def set_opp(watts: float) -> str:
 
 
 @mcp.tool()
+@_answers_on_lost_link
 def sweep_voltage(
     start_v: float,
     stop_v: float,
@@ -465,6 +510,7 @@ def sweep_voltage(
 
 
 @mcp.tool()
+@_answers_on_lost_link
 def sweep_current(
     start_a: float,
     stop_a: float,

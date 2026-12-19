@@ -147,10 +147,26 @@ def test_heartbeat_switches_off_on_alarm(receiver):
 
 
 def test_finish_reports_off_and_finished(receiver):
+    # v and i are not known after the switch-off (telemetry has stopped), so they are not the last measured ones
     r = InterlockReporter(receiver.url, Switch())
     r.update(on=True, v=1.0, i=0.1)
     r.finish()
-    assert receiver.bodies()[-1] == {"on": False, "v": 1.0, "i": 0.1, "owner": OWNER, "finished": True}
+    assert receiver.bodies()[-1] == {"on": False, "v": None, "i": None, "owner": OWNER, "finished": True}
+
+
+def test_finish_after_a_failed_switch_off_does_not_report_off(receiver):
+    r = InterlockReporter(receiver.url, Switch())
+    r.update(on=True, v=1.0, i=0.1)
+    r.finish(switched_off=False)
+    assert receiver.bodies() == []           # the receiver's last state ages out instead
+
+
+def test_finish_on_a_lost_link_reports_the_lost_link(receiver):
+    r = InterlockReporter(receiver.url, Switch(), silence=lambda: 7.0)
+    r.update(on=True, v=1.0, i=0.1)
+    r.finish()
+    last = receiver.bodies()[-1]
+    assert last["on"] is None and last["link"] == "lost" and last["finished"] is True
 
 
 LIM = {"volts": 1.5, "amps": 0.2, "ovp": 2.0, "ocp": 0.25}

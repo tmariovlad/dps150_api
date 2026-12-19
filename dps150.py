@@ -333,20 +333,29 @@ class DPS150:
             self._otp_ceiling = state.get("otp_ceiling", 0.0)
             self._lvp_ceiling = state.get("lvp_ceiling", 0.0)
 
-    def disconnect(self):
-        """Turn output off and close the session (safe shutdown)."""
+    def disconnect(self) -> Optional[bool]:
+        """Turn output off and close the session (safe shutdown).
+
+        Returns True when the output-off command was written, False when writing
+        it failed (the port is closed anyway, and the output state is unknown),
+        None when no port was open. The supply does not answer writes, so True
+        says the command left, not that the supply obeyed it.
+        """
+        written = None
         if self._ser and self._ser.is_open:
             self.stop_telemetry()
             try:
                 self.output_off()
+                written = True
             except Exception:
-                pass
+                written = False
             try:
                 self._send_and_recv(CMD_SESSION, 0x00, b"\x00", wait=0.3)
             except Exception:
                 pass
             self._ser.close()
         self._ser = None
+        return written
 
     def close(self):
         """Close the session without turning output off.

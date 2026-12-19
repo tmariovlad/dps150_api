@@ -191,9 +191,14 @@ class InterlockReporter:
         """Ask the receiver now whether an alarm is latched (None also when it is absent)."""
         return self.report()
 
-    def finish(self):
-        """Last report: the output is off and this owner is done."""
-        self.update(on=False)
+    def finish(self, switched_off: bool = True):
+        """Last report: the output is off and this owner is done.
+
+        v and i go as null: telemetry has stopped, so the last measured values
+        predate the switch-off. When the switch-off could not be sent, nothing
+        claims the output is off: the receiver's last state ages out instead
+        (on a lost link it still gets the lost-link report)."""
+        self.update(on=False if switched_off else None, v=None, i=None)
         self._post({"finished": True})
 
     # -- heartbeat ----------------------------------------------------------

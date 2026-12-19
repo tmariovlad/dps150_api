@@ -14,7 +14,7 @@ Based on [nasheed-x/dps150_api](https://github.com/nasheed-x/dps150_api) by Nash
 | `dps150_mcp.py` | MCP server — exposes the library as tools for Claude Code, Codex, Cursor, Amp, etc. |
 | `dps150_interlock.py` | Optional safety interlock: reports the supply state to an HTTP receiver and switches the output off on its alarm (off unless `DPS150_INTERLOCK_URL` is set) |
 | `PROTOCOL.md` | Full protocol specification reverse-engineered from the official FNIRSI Windows app |
-| `tests/` | 152 pytest tests covering protocol, library, interlock, and MCP layer — all serial I/O mocked, no device needed |
+| `tests/` | 162 pytest tests covering protocol, library, interlock, and MCP layer — all serial I/O mocked, no device needed |
 
 ## Requirements
 
@@ -125,7 +125,7 @@ The server exposes these tools:
 | Tool | Description |
 |------|-------------|
 | `connect(port)` | Open session, read device info |
-| `disconnect()` | Output off + close session |
+| `disconnect()` | Output off + close session; `"output": "unknown"` when the switch-off could not be written or the supply is silent |
 | `read_state()` | Full state dump as JSON |
 | `set_voltage(volts)` | Set voltage setpoint |
 | `set_current(amps)` | Set current limit |
@@ -180,7 +180,10 @@ every output change:
   so a change on the front panel shows only after the next `read_state`. A value
   not known (or being written) is `null`; the key is left out while none is
   known. NaN is never sent.
-- On `disconnect()` a last report goes out with `"on": false, "finished": true`.
+- On `disconnect()` a last report goes out with `"on": false, "finished": true`
+  and `v`, `i` null (telemetry has stopped, so the last measured values predate
+  the switch-off). When the switch-off could not be written, no last report goes
+  out and the receiver's last state ages out.
 
 The receiver answers with JSON. `{"alarm": null}` (or no `alarm`) means all
 clear. A latched alarm is any object, for example
@@ -203,7 +206,12 @@ When nothing at all has come from it for more than 3 s, the link counts as lost:
   link). A receiver that requires `on` to be true or false will refuse this
   state and let the last good one expire, which also reads as "unknown";
 - `output_on`, `set_output` and the sweeps are refused, and every tool reply
-  carries `link_lost` with the seconds of silence and what to check.
+  carries `link_lost` with the seconds of silence and what to check. A command
+  that fails (with the USB cable pulled the port is gone and every write raises)
+  answers with its `error` and `link_lost` instead of a bare exception;
+- `disconnect()` answers `"output": "unknown"` with an `error`, not `"off"`:
+  the off command may never have arrived. The same happens on a live link when
+  the off command could not be written. Check the supply's display.
 
 `connect()` fails with `IOError` when the supply does not answer with its model.
 
@@ -232,11 +240,16 @@ and check the output after it.
   unknown, not reproduced since). Commands still answered `ok` and the receiver
   kept getting the commanded state; the lost-link check above was added for that.
 - **Lost link.** `DPS150.seconds_since_rx()` says how long the supply has been
-  silent; `connect()` refuses a supply that does not answer.
+  silent; `connect()` refuses a supply that does not answer; `disconnect()`
+  returns whether the output-off command was written. Tested on a real DPS-150
+  with its USB cable pulled: the receiver got the lost-link report within 3 s and
+  `output_on` was refused; after a replug, `disconnect()` and `connect()` brought
+  it back. With the output on (1 V, no load) the longest silence in 60 s was
+  0.56 s, the same as idle.
 
 ## Tests
 
-152 tests covering protocol encoding (against PROTOCOL.md examples), validation, state parsing, telemetry, the serial I/O lock, the interlock, and the MCP tool layer. All serial I/O is mocked — no device needed.
+162 tests covering protocol encoding (against PROTOCOL.md examples), validation, state parsing, telemetry, the serial I/O lock, the interlock, and the MCP tool layer. All serial I/O is mocked — no device needed.
 
 ```bash
 just test

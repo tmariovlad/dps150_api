@@ -147,6 +147,7 @@ def test_disconnect_reports_finished_and_stops(receiver):
     psu.disconnect.assert_called_once()
     assert receiver.bodies()[-1]["finished"] is True
     assert receiver.bodies()[-1]["on"] is False
+    assert receiver.bodies()[-1]["v"] is None        # not the voltage measured before the switch-off
     assert dps150_mcp._reporter is None
     n = len(receiver.bodies())
     time.sleep(0.2)
@@ -285,6 +286,66 @@ def test_the_receiver_hears_link_lost_not_the_commanded_state(receiver):
     dps150_mcp.output_off()
     assert receiver.bodies()[-1]["link"] == "lost"
     assert receiver.bodies()[-1]["on"] is None
+
+
+PORT_GONE = PermissionError(13, "The device does not recognize the command.", None, 22)
+
+
+@pytest.mark.parametrize("name, call", [
+    ("output_off", lambda: dps150_mcp.output_off()),
+    ("set_voltage", lambda: dps150_mcp.set_voltage(0.0)),
+    ("read_state", lambda: dps150_mcp.read_state()),
+])
+def test_a_failing_command_on_a_silent_supply_answers_with_link_lost(receiver, name, call):
+    # USB cable pulled: the port is gone, so writes raise instead of "succeeding"
+    psu = _mock_psu()
+    _connect(psu)
+    psu.seconds_since_rx.return_value = 12.0
+    getattr(psu, name).side_effect = PORT_GONE
+    reply = json.loads(call())
+    assert "does not recognize the command" in reply["error"]
+    assert reply["link_lost"]["silent_s"] == 12.0
+
+
+def test_a_failing_command_on_a_live_link_still_raises(receiver):
+    psu = _mock_psu()
+    _connect(psu)
+    psu.set_voltage.side_effect = PORT_GONE
+    with pytest.raises(PermissionError):
+        dps150_mcp.set_voltage(0.0)
+
+
+def test_disconnect_does_not_say_off_when_the_switch_off_failed(receiver):
+    psu = _mock_psu()
+    _connect(psu)
+    psu.disconnect.return_value = False
+    reply = json.loads(dps150_mcp.disconnect())
+    assert reply["status"] == "disconnected"
+    assert reply["output"] == "unknown"
+    assert "could not be written" in reply["error"]
+    assert all(b.get("on") is not False for b in receiver.bodies() if b.get("finished"))
+    assert dps150_mcp._psu is None
+
+
+def test_disconnect_from_a_silent_supply_does_not_say_off(receiver):
+    psu = _mock_psu()
+    _connect(psu)
+    psu.seconds_since_rx.return_value = 12.0
+    psu.disconnect.return_value = True        # written, but nothing says the supply got it
+    reply = json.loads(dps150_mcp.disconnect())
+    assert reply["output"] == "unknown"
+    assert "sent nothing for 12.0 s" in reply["error"]
+    assert reply["link_lost"]["silent_s"] == 12.0
+    last = receiver.bodies()[-1]
+    assert last["on"] is None and last["link"] == "lost" and last["finished"] is True
+
+
+def test_disconnect_says_off_when_written_on_a_live_link(receiver):
+    psu = _mock_psu()
+    _connect(psu)
+    psu.disconnect.return_value = True
+    reply = json.loads(dps150_mcp.disconnect())
+    assert reply == {"status": "disconnected", "output": "off"}
 
 
 def test_connect_to_a_silent_supply_is_an_error(receiver):
