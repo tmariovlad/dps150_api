@@ -21,6 +21,7 @@ from typing import Callable, Optional
 
 ENV_VAR = "DPS150_INTERLOCK_URL"
 OWNER = "mcp dps150"
+STALE_AFTER = 3.0   # s of silence from the supply that count as a lost link (it pushes telemetry every ~0.5 s)
 LIMIT_KEYS = ("volts", "amps", "ovp", "ocp")   # set voltage, current limit, OVP, OCP (DPS150.limits())
 
 
@@ -72,13 +73,21 @@ class InterlockReporter:
     """Keeps the last known output state, posts it every `interval` seconds and
     switches the output off through `switch_off` when the receiver has an alarm.
     `limits`, when given, returns the settings (DPS150.limits()); it is read at
-    every post, so a changed setting goes with the next report."""
+    every post, so a changed setting goes with the next report.
+    `silence`, when given, returns the seconds since the supply last sent anything
+    (DPS150.seconds_since_rx()); past `stale_after` the link counts as lost and the
+    receiver gets {"on": null, "link": "lost"} instead of the last state, which may
+    be only what was commanded."""
 
     def __init__(self, url: str, switch_off: Callable[[], None], interval: float = 1.0,
-                 timeout: float = 0.5, limits: Optional[Callable[[], dict]] = None):
+                 timeout: float = 0.5, limits: Optional[Callable[[], dict]] = None,
+                 silence: Optional[Callable[[], Optional[float]]] = None,
+                 stale_after: float = STALE_AFTER):
         self.url = url
         self._switch_off = switch_off
         self._limits = limits
+        self._silence = silence
+        self.stale_after = stale_after
         self.interval = interval
         self.timeout = timeout
         self._mu = threading.Lock()
@@ -116,9 +125,31 @@ class InterlockReporter:
             cut, self._cut = self._cut, None
             return cut
 
+    def link_lost(self) -> Optional[float]:
+        """Seconds the supply has been silent when that is past stale_after; None while the link is fine."""
+        if self._silence is None:
+            return None
+        try:
+            silent = self._silence()
+        except Exception:
+            return None
+        if silent is None or silent <= self.stale_after:
+            return None
+        return silent
+
     # -- receiver -----------------------------------------------------------
 
     def _post(self, extra: Optional[dict] = None) -> Optional[dict]:
+        silent = self.link_lost()
+        if silent is not None:
+            state = {"on": None, "v": None, "i": None, "link": "lost", "silent_s": round(silent, 1),
+                     "owner": OWNER}
+            if extra:
+                state.update(extra)
+            reached, alarm = post_state(self.url, state, self.timeout)
+            if reached:
+                self.reached = True
+            return alarm
         with self._mu:
             state = dict(self._state)
         if not isinstance(state["on"], bool):

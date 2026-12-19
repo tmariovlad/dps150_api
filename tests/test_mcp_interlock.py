@@ -46,6 +46,7 @@ def _mock_psu(state=STATE):
     psu.max_current = 5.0
     psu.read_state.return_value = dict(state)
     psu.limits.return_value = {"volts": None, "amps": None, "ovp": None, "ocp": None}
+    psu.seconds_since_rx.return_value = 0.1
     return psu
 
 
@@ -242,3 +243,54 @@ def test_a_text_alarm_is_named_in_the_refusal(receiver):
     reply = json.loads(dps150_mcp.output_on())
     assert reply["error"].startswith("Interlock alarm latched: overheat.")
     psu.output_on.assert_not_called()
+
+
+# -- the supply goes silent ------------------------------------------------------
+
+@pytest.mark.parametrize("call", [
+    lambda: dps150_mcp.output_on(),
+    lambda: dps150_mcp.set_output(1.0, 0.05),
+    lambda: dps150_mcp.sweep_voltage(0.0, 1.0, 0.5, 0.0, 0.1),
+    lambda: dps150_mcp.sweep_current(0.0, 0.1, 0.05, 0.0, 1.0),
+])
+def test_output_is_not_switched_on_while_the_supply_is_silent(receiver, call):
+    psu = _mock_psu({"output_on": False, "output_voltage": 0.0, "output_current": 0.0})
+    _connect(psu)
+    psu.seconds_since_rx.return_value = 12.0
+    reply = json.loads(call())
+    assert "sent nothing for 12.0 s" in reply["error"]
+    psu.output_on.assert_not_called()
+    psu.set_output.assert_not_called()
+    psu.sweep_voltage.assert_not_called()
+    psu.sweep_current.assert_not_called()
+
+
+def test_every_reply_warns_while_the_supply_is_silent(receiver):
+    psu = _mock_psu()
+    _connect(psu)
+    psu.seconds_since_rx.return_value = 7.0
+    reply = json.loads(dps150_mcp.output_off())
+    assert reply["output"] == "off"
+    assert reply["link_lost"]["silent_s"] == 7.0
+    assert "replug" in reply["link_lost"]["action"]
+    psu.seconds_since_rx.return_value = 0.2
+    assert "link_lost" not in json.loads(dps150_mcp.output_off())
+
+
+def test_the_receiver_hears_link_lost_not_the_commanded_state(receiver):
+    psu = _mock_psu()
+    _connect(psu)
+    dps150_mcp._reporter.stop()
+    psu.seconds_since_rx.return_value = 7.0
+    dps150_mcp.output_off()
+    assert receiver.bodies()[-1]["link"] == "lost"
+    assert receiver.bodies()[-1]["on"] is None
+
+
+def test_connect_to_a_silent_supply_is_an_error(receiver):
+    psu = _mock_psu()
+    psu.connect.side_effect = IOError("No answer from the supply on COMX")
+    with pytest.raises(IOError):
+        _connect(psu)
+    assert dps150_mcp._psu is None
+    assert dps150_mcp._reporter is None

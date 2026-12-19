@@ -151,6 +151,9 @@ class DPS150:
         # Settings last written here or read from the supply (limits())
         self._limits: dict = dict.fromkeys(LIMIT_KEYS)
 
+        # When the supply last sent any byte (time.monotonic()); None: nothing yet
+        self._last_rx: Optional[float] = None
+
         # Telemetry thread
         self._telemetry_thread: Optional[threading.Thread] = None
         self._telemetry_stop = threading.Event()
@@ -216,8 +219,23 @@ class DPS150:
             self._ser.write(pkt)
             time.sleep(wait)
             resp = self._ser.read(self._ser.in_waiting or 256)
+        self._note_rx(resp)
         self._dispatch_telemetry(parse_responses(resp), register)
         return resp
+
+    def _note_rx(self, data: bytes):
+        if data:
+            self._last_rx = time.monotonic()
+
+    def seconds_since_rx(self) -> Optional[float]:
+        """Seconds since the supply last sent anything; None if it never has.
+
+        The supply pushes telemetry on its own about every 500 ms, even idle, so
+        while the telemetry thread runs a silence of a few seconds means the link
+        is gone. Writes get no answer, so they cannot tell.
+        """
+        last = self._last_rx
+        return None if last is None else time.monotonic() - last
 
     def _dispatch_telemetry(self, packets, register: int):
         """Hand the telemetry pushed during a command's wait to the callback.
@@ -296,6 +314,11 @@ class DPS150:
 
         # Read device info
         self._model = self._read_string_register(REG_MODEL)
+        if self._model is None:
+            # an open port with nothing answering: a "connected" supply that obeys nothing
+            self._ser.close()
+            self._ser = None
+            raise IOError(f"No answer from the supply on {self._port}")
         self._fw_version = self._read_string_register(REG_FW_VERSION)
         self._hw_version = self._read_string_register(REG_HW_VERSION)
 
@@ -354,6 +377,7 @@ class DPS150:
             # The full dump is large; collect any additional bytes
             time.sleep(0.3)
             extra = self._ser.read(self._ser.in_waiting or 0)
+            self._note_rx(extra)
             if extra:
                 # packets complete in the first read were dispatched there
                 seen = len(parse_responses(resp))
@@ -818,6 +842,7 @@ class DPS150:
                 break
 
             if data:
+                self._note_rx(data)
                 for pkt in parse_responses(data):
                     parsed = self._parse_telemetry_packet(pkt)
                     if parsed and self._telemetry_callback:

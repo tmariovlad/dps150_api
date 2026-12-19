@@ -1,0 +1,60 @@
+"""The library knows when the supply last sent anything, and connect() refuses a supply that says nothing.
+
+The supply pushes telemetry on its own (V/I/P about every 500 ms, even idle), so a long silence while
+the telemetry thread runs means the link is gone: once on a real DPS-150 it went mute on serial until
+its USB cable was replugged, while every write still "succeeded".
+"""
+
+import time
+from unittest.mock import patch
+
+import pytest
+
+import sys, os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from dps150 import DPS150, build_packet, HEADER_RX, CMD_READ, CMD_WRITE, REG_OUTPUT_STATE
+from test_io_lock import TimedSerial
+
+TELEMETRY = build_packet(HEADER_RX, CMD_READ, REG_OUTPUT_STATE, b"\x01")
+
+
+def _psu(script):
+    with patch("dps150.serial.Serial"):
+        psu = DPS150("COMX")
+    psu._ser = TimedSerial(script)
+    return psu
+
+
+def test_nothing_received_yet_is_none():
+    assert _psu(lambda pkt: []).seconds_since_rx() is None
+
+
+def test_an_answer_counts_as_received():
+    psu = _psu(lambda pkt: [(0.01, TELEMETRY)])
+    psu._send_and_recv(CMD_READ, REG_OUTPUT_STATE, b"\x00", wait=0.05)
+    assert psu.seconds_since_rx() < 0.5
+
+
+def test_telemetry_counts_as_received_and_silence_grows():
+    psu = _psu(lambda pkt: [(0.05, TELEMETRY)])
+    psu.start_telemetry(lambda d: None)
+    try:
+        psu._send(CMD_WRITE, REG_OUTPUT_STATE, b"\x01")      # no answer read: the telemetry thread gets the push
+        time.sleep(0.3)
+        first = psu.seconds_since_rx()
+        assert first is not None and first < 0.3
+        time.sleep(0.3)
+        assert psu.seconds_since_rx() >= first + 0.25
+    finally:
+        psu.stop_telemetry()
+
+
+def test_connect_refuses_a_supply_that_says_nothing():
+    mute = TimedSerial(lambda pkt: [])
+    with patch("dps150.serial.Serial", return_value=mute):
+        psu = DPS150("COMX")
+        with pytest.raises(IOError, match="No answer"):
+            psu.connect()
+    assert mute.is_open is False

@@ -14,7 +14,7 @@ Based on [nasheed-x/dps150_api](https://github.com/nasheed-x/dps150_api) by Nash
 | `dps150_mcp.py` | MCP server — exposes the library as tools for Claude Code, Codex, Cursor, Amp, etc. |
 | `dps150_interlock.py` | Optional safety interlock: reports the supply state to an HTTP receiver and switches the output off on its alarm (off unless `DPS150_INTERLOCK_URL` is set) |
 | `PROTOCOL.md` | Full protocol specification reverse-engineered from the official FNIRSI Windows app |
-| `tests/` | 136 pytest tests covering protocol, library, interlock, and MCP layer — all serial I/O mocked, no device needed |
+| `tests/` | 152 pytest tests covering protocol, library, interlock, and MCP layer — all serial I/O mocked, no device needed |
 
 ## Requirements
 
@@ -193,6 +193,20 @@ clear. A latched alarm is any object, for example
 - `output_on`, `set_output` and the sweeps are refused until the receiver stops
   answering with the alarm.
 
+**A silent supply is a lost link.** The supply pushes telemetry on its own
+(about 9 packets a second when idle; the longest gap seen in 30 s was 0.56 s).
+When nothing at all has come from it for more than 3 s, the link counts as lost:
+
+- the receiver gets `{"on": null, "v": null, "i": null, "link": "lost",
+  "silent_s": 7.2, "owner": "mcp dps150"}` instead of the last state, which may
+  be only what was commanded (writes get no answer, so they "succeed" on a dead
+  link). A receiver that requires `on` to be true or false will refuse this
+  state and let the last good one expire, which also reads as "unknown";
+- `output_on`, `set_output` and the sweeps are refused, and every tool reply
+  carries `link_lost` with the seconds of silence and what to check.
+
+`connect()` fails with `IOError` when the supply does not answer with its model.
+
 No receiver running is not an error: the supply works as without the interlock.
 Each request times out after 0.5 s.
 
@@ -213,15 +227,16 @@ and check the output after it.
   ports and a fake receiver. On a real DPS-150 (firmware V1.1, no load, 1 V)
   with an HTTP receiver: a latched alarm switched the output off within 0.9 s,
   `output_on` was refused until the alarm was cleared, and the limits and the
-  final `finished` report reached the receiver. Known gaps: once, on the first
-  attempt, the supply stopped answering on serial until its USB cable was
-  replugged (cause unknown, not reproduced since); while the supply is silent
-  like that, the commands still answer `ok` and the receiver keeps getting the
-  last commanded state, so it cannot tell a lost link from a healthy one.
+  final `finished` report reached the receiver. Once, on the first attempt, the
+  supply stopped answering on serial until its USB cable was replugged (cause
+  unknown, not reproduced since). Commands still answered `ok` and the receiver
+  kept getting the commanded state; the lost-link check above was added for that.
+- **Lost link.** `DPS150.seconds_since_rx()` says how long the supply has been
+  silent; `connect()` refuses a supply that does not answer.
 
 ## Tests
 
-136 tests covering protocol encoding (against PROTOCOL.md examples), validation, state parsing, telemetry, the serial I/O lock, the interlock, and the MCP tool layer. All serial I/O is mocked — no device needed.
+152 tests covering protocol encoding (against PROTOCOL.md examples), validation, state parsing, telemetry, the serial I/O lock, the interlock, and the MCP tool layer. All serial I/O is mocked — no device needed.
 
 ```bash
 just test

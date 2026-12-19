@@ -224,3 +224,30 @@ def test_an_answer_that_is_not_a_json_object_is_no_alarm(receiver, body):
     receiver.raw = body
     assert r.report() is None
     assert sw.calls == 0
+
+
+# -- link lost: the supply sends nothing --------------------------------------
+
+def test_a_silent_supply_is_reported_as_link_lost(receiver):
+    # the commanded state must not go out as if it were the supply's: the receiver gets "unknown"
+    r = InterlockReporter(receiver.url, Switch(), silence=lambda: 5.04, stale_after=3.0)
+    r.update(on=True, v=1.0, i=0.0)
+    r.report()
+    assert receiver.bodies() == [{"on": None, "v": None, "i": None, "link": "lost", "silent_s": 5.0,
+                                  "owner": OWNER}]
+    assert r.link_lost() == pytest.approx(5.04)
+
+
+def test_link_lost_is_reported_even_before_the_output_state_is_known(receiver):
+    r = InterlockReporter(receiver.url, Switch(), silence=lambda: 9.0)
+    r.report()
+    assert receiver.bodies()[0]["link"] == "lost"
+
+
+@pytest.mark.parametrize("silent", [0.4, 2.9, None])
+def test_a_supply_heard_recently_or_never_asked_is_not_lost(receiver, silent):
+    r = InterlockReporter(receiver.url, Switch(), silence=lambda: silent, stale_after=3.0)
+    r.update(on=True, v=1.0, i=0.0)
+    r.report()
+    assert r.link_lost() is None
+    assert receiver.bodies() == [{"on": True, "v": 1.0, "i": 0.0, "owner": OWNER}]

@@ -63,6 +63,11 @@ _psu: Optional[DPS150] = None
 # Interlock reporter while connected (None: interlock off or not connected)
 _reporter: Optional[InterlockReporter] = None
 INTERLOCK_INTERVAL = 1.0   # seconds between reports (the heartbeat a receiver can watch)
+LINK_LOST_ACTION = (
+    "the supply has sent nothing, not even its own telemetry: commands may not reach it "
+    "and its output state is unknown. Check its USB cable and power (a DPS-150 that went "
+    "mute on serial came back after a USB replug), then disconnect() and connect()."
+)
 
 
 def _require_connection() -> DPS150:
@@ -98,6 +103,9 @@ def _reply(obj: dict, earlier: Optional[dict] = None) -> str:
         else:
             cut["action"] = "output switched off by the interlock alarm"
         obj = dict(obj, interlock_alarm=cut)
+    silent = _reporter.link_lost() if _reporter is not None else None
+    if silent is not None:
+        obj = dict(obj, link_lost={"silent_s": round(silent, 1), "action": LINK_LOST_ACTION})
     return json.dumps(obj)
 
 
@@ -115,10 +123,15 @@ def _describe_alarm(alarm: dict) -> str:
     return text
 
 
-def _refuse_if_alarm() -> Optional[str]:
-    """An error reply when the receiver has a latched alarm; None when the output may go on."""
+def _refuse_switch_on() -> Optional[str]:
+    """An error reply when the output must not go on (the supply is silent, or the receiver
+    has a latched alarm); None when it may."""
     if _reporter is None:
         return None
+    silent = _reporter.link_lost()
+    if silent is not None:
+        return _reply({"error": (f"The supply has sent nothing for {silent:.1f} s; "
+                                 "the output is not switched on.")})
     alarm = _reporter.latched_alarm()
     if alarm is None:
         return None
@@ -141,7 +154,8 @@ def _start_reporting(psu: DPS150) -> Optional[dict]:
     url = interlock_url_from_env()
     if url is None:
         return None
-    reporter = InterlockReporter(url, psu.output_off, interval=INTERLOCK_INTERVAL, limits=psu.limits)
+    reporter = InterlockReporter(url, psu.output_off, interval=INTERLOCK_INTERVAL, limits=psu.limits,
+                                 silence=psu.seconds_since_rx)
     try:
         state = psu.read_state()
     except Exception as e:      # the supply is connected; the receiver just gets no state yet
@@ -314,7 +328,7 @@ def set_output(volts: float, amps: float) -> str:
         amps: Desired current limit in amps.
     """
     psu = _require_connection()
-    refused = _refuse_if_alarm()
+    refused = _refuse_switch_on()
     if refused:
         return refused
     earlier = _take_cut()
@@ -336,7 +350,7 @@ def output_on() -> str:
     voltage and current setpoints are currently configured.
     """
     psu = _require_connection()
-    refused = _refuse_if_alarm()
+    refused = _refuse_switch_on()
     if refused:
         return refused
     earlier = _take_cut()
@@ -433,7 +447,7 @@ def sweep_voltage(
         JSON with a list of readings at each step.
     """
     psu = _require_connection()
-    refused = _refuse_if_alarm()
+    refused = _refuse_switch_on()
     if refused:
         return refused
     earlier = _take_cut()
@@ -477,7 +491,7 @@ def sweep_current(
         JSON with a list of readings at each step.
     """
     psu = _require_connection()
-    refused = _refuse_if_alarm()
+    refused = _refuse_switch_on()
     if refused:
         return refused
     earlier = _take_cut()
