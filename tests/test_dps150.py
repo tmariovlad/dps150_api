@@ -297,3 +297,52 @@ class TestTelemetryParsing:
         """Unknown register returns None."""
         pkt = self._make_telem_packet(0xAA, bytes([0x01]))
         assert DPS150._parse_telemetry_packet(pkt) is None
+
+
+# ---------------------------------------------------------------------------
+# Settings remembered (limits)
+# ---------------------------------------------------------------------------
+
+class TestLimits:
+
+    def test_unknown_until_set_or_read(self, mock_psu):
+        assert mock_psu.limits() == {"volts": None, "amps": None, "ovp": None, "ocp": None}
+
+    def test_setters_remember_what_they_wrote(self, mock_psu):
+        mock_psu.set_voltage(1.5)
+        mock_psu.set_current(0.2)
+        mock_psu.set_ovp(2.0)
+        mock_psu.set_ocp(0.25)
+        assert mock_psu.limits() == {"volts": 1.5, "amps": 0.2, "ovp": 2.0, "ocp": 0.25}
+
+    def test_set_output_remembers_both(self, mock_psu):
+        mock_psu.set_output(12.6, 2.0)
+        assert mock_psu.limits()["volts"] == 12.6
+        assert mock_psu.limits()["amps"] == 2.0
+
+    def test_a_refused_value_keeps_the_old_one(self, mock_psu):
+        mock_psu.set_current(0.2)
+        with pytest.raises(ValueError):
+            mock_psu.set_current(99.0)
+        assert mock_psu.limits()["amps"] == 0.2
+
+    def test_a_failed_write_forgets_the_value(self, mock_psu):
+        # the write may or may not have reached the supply: unknown, not the old value
+        mock_psu.set_current(0.2)
+        mock_psu._send.side_effect = IOError("port gone")
+        with pytest.raises(IOError):
+            mock_psu.set_current(0.3)
+        assert mock_psu.limits()["amps"] is None
+
+    def test_read_state_gives_the_values_on_the_supply(self, mock_psu):
+        # set on the front panel: only a state read sees it
+        mock_psu.set_current(0.2)
+        mock_psu._ser.read = MagicMock(return_value=b"")
+        mock_psu.read_state()
+        lim = mock_psu.limits()
+        assert abs(lim["volts"] - 5.0) < 0.01 and abs(lim["amps"] - 1.0) < 0.01
+        assert abs(lim["ovp"] - 25.0) < 0.01 and abs(lim["ocp"] - 5.5) < 0.01
+
+    def test_a_copy_is_returned(self, mock_psu):
+        mock_psu.limits()["amps"] = 3.0
+        assert mock_psu.limits()["amps"] is None

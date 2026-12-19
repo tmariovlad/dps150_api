@@ -74,6 +74,9 @@ PROTECTION_NAMES = ["OK", "OVP", "OCP", "OPP", "OTP", "LVP", "REP"]
 DEFAULT_MAX_VOLTAGE = 24.0
 DEFAULT_MAX_CURRENT = 5.0
 
+# The keys of DPS150.limits(), also sent as "limits" in the interlock reports
+LIMIT_KEYS = ("volts", "amps", "ovp", "ocp")
+
 # §4.5 Inter-Command Delay
 CMD_DELAY = 0.05  # 50 ms
 
@@ -144,6 +147,9 @@ class DPS150:
         self._opp_ceiling: float = 0.0
         self._otp_ceiling: float = 0.0
         self._lvp_ceiling: float = 0.0
+
+        # Settings last written here or read from the supply (limits())
+        self._limits: dict = dict.fromkeys(LIMIT_KEYS)
 
         # Telemetry thread
         self._telemetry_thread: Optional[threading.Thread] = None
@@ -404,6 +410,8 @@ class DPS150:
             "otp_ceiling": parse_float(d, 131),
             "lvp_ceiling": parse_float(d, 135),
         }
+        self._limits = {"volts": state["voltage_setpoint"], "amps": state["current_setpoint"],
+                        "ovp": state["ovp"], "ocp": state["ocp"]}
         return state
 
     def read_voltage(self) -> float:
@@ -441,6 +449,25 @@ class DPS150:
             raise IOError("Failed to read state from device")
         return state["temperature"]
 
+    # -- Settings remembered (limits) -----------------------------------------
+
+    def limits(self) -> dict:
+        """The settings last written through this object or read by read_state():
+        volts (voltage setpoint), amps (current limit), ovp, ocp; None = not known.
+
+        The supply does not push its setpoints in telemetry, so a change made on
+        the front panel shows here only after the next read_state().
+        """
+        return dict(self._limits)
+
+    def _write_setting(self, key: str, register: int, value: float):
+        # Unknown while the write is under way (and after a failed one, which may
+        # or may not have reached the supply). The dict is replaced, never changed
+        # in place, because another thread copies it.
+        self._limits = {**self._limits, key: None}
+        self._write_float(register, value)
+        self._limits = {**self._limits, key: float(value)}
+
     # -- Output control (§5.2) -----------------------------------------------
 
     def set_voltage(self, volts: float):
@@ -449,7 +476,7 @@ class DPS150:
             raise ValueError(
                 f"Voltage {volts:.3f}V out of range [0, {self._max_voltage:.1f}V]"
             )
-        self._write_float(REG_W_VOLTAGE, volts)
+        self._write_setting("volts", REG_W_VOLTAGE, volts)
 
     def set_current(self, amps: float):
         """Set the current limit. Validates against device max."""
@@ -457,7 +484,7 @@ class DPS150:
             raise ValueError(
                 f"Current {amps:.3f}A out of range [0, {self._max_current:.1f}A]"
             )
-        self._write_float(REG_W_CURRENT, amps)
+        self._write_setting("amps", REG_W_CURRENT, amps)
 
     def output_on(self):
         """Enable the output."""
@@ -486,7 +513,7 @@ class DPS150:
             )
         if volts < 0:
             raise ValueError("OVP must be non-negative")
-        self._write_float(REG_W_OVP, volts)
+        self._write_setting("ovp", REG_W_OVP, volts)
 
     def set_ocp(self, amps: float):
         """Set over-current protection threshold."""
@@ -496,7 +523,7 @@ class DPS150:
             )
         if amps < 0:
             raise ValueError("OCP must be non-negative")
-        self._write_float(REG_W_OCP, amps)
+        self._write_setting("ocp", REG_W_OCP, amps)
 
     def set_opp(self, watts: float):
         """Set over-power protection threshold."""
