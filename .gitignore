@@ -5,5 +5,26 @@ __pycache__/
 dist/
 build/
 .venv/
+venv/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
 uv.lock
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Machine-specific files: agent notes and checks that need local services
+CLAUDE.local.md
+.claude/settings.local.json
+local/
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store

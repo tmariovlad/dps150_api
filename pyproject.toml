@@ -5,7 +5,7 @@ description = "Python API, CLI, and MCP server for the FNIRSI DPS-150 power supp
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
-authors = [{ name = "Nasheed Ur Rehman" }]
+authors = [{ name = "Nasheed Ur Rehman" }, { name = "tmariovlad" }]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -25,7 +25,8 @@ mcp = ["fastmcp"]
 dev = ["pytest"]
 
 [project.urls]
-Repository = "https://github.com/nasheed-x/dps150_api"
+Repository = "https://github.com/tmariovlad/dps150"
+Upstream = "https://github.com/nasheed-x/dps150_api"
 
 [project.scripts]
 dps150 = "dps150:_cli"

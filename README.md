@@ -4,14 +4,17 @@ Python API and MCP server for the [FNIRSI DPS-150](https://www.fnirsi.cn/) progr
 
 Designed for automated testing workflows where an LLM (via MCP) or a Python script needs to control a bench power supply with built-in safety checks.
 
+Based on [nasheed-x/dps150_api](https://github.com/nasheed-x/dps150_api) by Nasheed Ur Rehman (MIT). What this copy adds is listed under [Changes from upstream](#changes-from-upstream).
+
 ## Files
 
 | File | Description |
 |------|-------------|
 | `dps150.py` | Python library + CLI — single-file `DPS150` class wrapping all serial communication |
 | `dps150_mcp.py` | MCP server — exposes the library as tools for Claude Code, Codex, Cursor, Amp, etc. |
+| `dps150_interlock.py` | Optional safety interlock: reports the supply state to an HTTP receiver and switches the output off on its alarm (off unless `DPS150_INTERLOCK_URL` is set) |
 | `PROTOCOL.md` | Full protocol specification reverse-engineered from the official FNIRSI Windows app |
-| `tests/` | 79 pytest tests covering protocol, library, and MCP layer — all serial I/O mocked, no device needed |
+| `tests/` | 127 pytest tests covering protocol, library, interlock, and MCP layer — all serial I/O mocked, no device needed |
 
 ## Requirements
 
@@ -142,9 +145,76 @@ The server exposes these tools:
 - Sweeps validate the full range before starting and turn output off when done
 - CLI commands that set state use `close()` (output stays on); read-only commands and sweeps use `disconnect()` (output off)
 
+## Safety interlock (optional)
+
+Another program can watch the supply and switch it off: a temperature monitor, a
+test rig, a dashboard. It cannot open the serial port itself (on Windows a COM
+port is opened by one process only), so the MCP server, which holds the port,
+reports to it over HTTP. The interlock is **off unless `DPS150_INTERLOCK_URL` is
+set** to the receiver's full URL:
+
+```json
+{
+  "mcpServers": {
+    "dps150": {
+      "command": "uv",
+      "args": ["run", "/path/to/dps150_mcp.py"],
+      "env": { "DPS150_INTERLOCK_URL": "http://127.0.0.1:8000/interlock" }
+    }
+  }
+}
+```
+
+While connected, the server POSTs the state to that URL once a second and on
+every output change:
+
+```json
+{"on": true, "v": 4.99, "i": 0.512, "owner": "mcp dps150",
+ "limits": {"volts": 5.0, "amps": 1.0, "ovp": 6.0, "ocp": 1.2}}
+```
+
+- `on`, `v`, `i`: output state, measured volts and amps (from telemetry). Nothing
+  is sent until `on` is known.
+- `limits`: the settings from `DPS150.limits()`, what the library last wrote or
+  read with `read_state()`. The supply does not push its setpoints in telemetry,
+  so a change on the front panel shows only after the next `read_state`. A value
+  not known (or being written) is `null`; the key is left out while none is
+  known. NaN is never sent.
+- On `disconnect()` a last report goes out with `"on": false, "finished": true`.
+
+The receiver answers with JSON. `{"alarm": null}` (or no `alarm`) means all
+clear. A latched alarm is any object, for example
+`{"name": "U3", "value": 61.2, "limit": 60.0, "unit": "C"}` or
+`{"message": "door open"}`. While one is latched:
+
+- if the output is on, the server switches it off at the next report, within about
+  a second (a running sweep stops),
+  and the next tool reply carries it as `interlock_alarm`;
+- `output_on`, `set_output` and the sweeps are refused until the receiver stops
+  answering with the alarm.
+
+No receiver running is not an error: the supply works as without the interlock.
+Each request times out after 0.5 s.
+
+**The server has no exit hook.** Restarting or killing the MCP process does not
+call `disconnect()`, so the output is left as it was, and while no server runs
+nothing obeys the interlock. Call `disconnect()` (output off) before a restart,
+and check the output after it.
+
+## Changes from upstream
+
+- **Serial I/O lock.** One re-entrant lock is held from a command's write to the
+  last read of its answer. Before, the telemetry thread could read a command's
+  answer and the command saw nothing. Telemetry read inside an answer window now
+  goes to the telemetry callback instead of being dropped.
+- **`DPS150.limits()`**: the voltage setpoint, current limit, OVP and OCP last
+  written or read.
+- **Safety interlock** (above), with its tests. Tested against fake serial ports
+  and a fake receiver; the interlock has not yet been run on a real supply.
+
 ## Tests
 
-79 tests covering protocol encoding (against PROTOCOL.md examples), validation, state parsing, telemetry, and the MCP tool layer. All serial I/O is mocked — no device needed.
+127 tests covering protocol encoding (against PROTOCOL.md examples), validation, state parsing, telemetry, the serial I/O lock, the interlock, and the MCP tool layer. All serial I/O is mocked — no device needed.
 
 ```bash
 just test
