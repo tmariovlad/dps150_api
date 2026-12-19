@@ -209,8 +209,15 @@ and check the output after it.
   goes to the telemetry callback instead of being dropped.
 - **`DPS150.limits()`**: the voltage setpoint, current limit, OVP and OCP last
   written or read.
-- **Safety interlock** (above), with its tests. Tested against fake serial ports
-  and a fake receiver; the interlock has not yet been run on a real supply.
+- **Safety interlock** (above), with its tests, which run against fake serial
+  ports and a fake receiver. On a real DPS-150 (firmware V1.1, no load, 1 V)
+  with an HTTP receiver: a latched alarm switched the output off within 0.9 s,
+  `output_on` was refused until the alarm was cleared, and the limits and the
+  final `finished` report reached the receiver. Known gaps: once, on the first
+  attempt, the supply stopped answering on serial until its USB cable was
+  replugged (cause unknown, not reproduced since); while the supply is silent
+  like that, the commands still answer `ok` and the receiver keeps getting the
+  last commanded state, so it cannot tell a lost link from a healthy one.
 
 ## Tests
 
