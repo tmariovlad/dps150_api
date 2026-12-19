@@ -29,21 +29,40 @@ from typing import Optional
 from fastmcp import FastMCP
 
 from dps150 import DPS150
+from dps150_interlock import InterlockReporter, interlock_url_from_env
+
+BASE_INSTRUCTIONS = (
+    "Controls an FNIRSI DPS-150 programmable DC power supply via USB serial. "
+    "The DPS-150 outputs 0-24V at 0-5A. Always connect() first, then use "
+    "other tools. The device has built-in safety: all voltage/current values "
+    "are validated against the device's reported maximums. disconnect() "
+    "automatically turns the output off. Protection thresholds (OVP, OCP, "
+    "OPP) can be set to prevent damage to connected circuits."
+)
+
+
+def server_instructions(interlock_url: Optional[str]) -> str:
+    """What the MCP client is told; the interlock is mentioned only when it is configured."""
+    if interlock_url is None:
+        return BASE_INSTRUCTIONS
+    return BASE_INSTRUCTIONS + (
+        f" While connected, the state is reported to a safety interlock at {interlock_url}; "
+        "an alarm latched there switches the output off, and output_on, set_output "
+        "and the sweeps are refused until the alarm is cleared at the receiver."
+    )
+
 
 mcp = FastMCP(
     "FNIRSI DPS-150 Power Supply",
-    instructions=(
-        "Controls an FNIRSI DPS-150 programmable DC power supply via USB serial. "
-        "The DPS-150 outputs 0-24V at 0-5A. Always connect() first, then use "
-        "other tools. The device has built-in safety: all voltage/current values "
-        "are validated against the device's reported maximums. disconnect() "
-        "automatically turns the output off. Protection thresholds (OVP, OCP, "
-        "OPP) can be set to prevent damage to connected circuits."
-    ),
+    instructions=server_instructions(interlock_url_from_env()),
 )
 
 # Global device handle — one connection at a time
 _psu: Optional[DPS150] = None
+
+# Interlock reporter while connected (None: interlock off or not connected)
+_reporter: Optional[InterlockReporter] = None
+INTERLOCK_INTERVAL = 1.0   # seconds between reports (the heartbeat a receiver can watch)
 
 
 def _require_connection() -> DPS150:
@@ -55,6 +74,101 @@ def _require_connection() -> DPS150:
 def _fmt(value: float, decimals: int = 3) -> float:
     """Round a float for clean JSON output."""
     return round(value, decimals)
+
+
+def _take_cut() -> Optional[dict]:
+    return _reporter.take_cut() if _reporter is not None else None
+
+
+def _reply(obj: dict, earlier: Optional[dict] = None) -> str:
+    """JSON reply; carries the interlock alarm that switched the output off since the last reply.
+
+    earlier: a switch-off taken before this command ran (output_on and the like
+    take it first, so the reply does not read as if this command was cut).
+    """
+    cut, before = _take_cut(), False
+    if cut is None and earlier is not None:
+        cut, before = earlier, True
+    if cut is not None:
+        if "switch_off_error" in cut:
+            cut["action"] = "switching the output off FAILED; still retrying every report"
+        elif before:
+            cut["action"] = ("output had been switched off by the interlock alarm, "
+                             "before this command (the alarm is no longer latched)")
+        else:
+            cut["action"] = "output switched off by the interlock alarm"
+        obj = dict(obj, interlock_alarm=cut)
+    return json.dumps(obj)
+
+
+def _describe_alarm(alarm: dict) -> str:
+    """The receiver's own message, or what its fields say (label, value, limit, unit)."""
+    if alarm.get("message"):
+        return str(alarm["message"])
+    label = alarm.get("name") or alarm.get("zone") or "alarm"
+    if alarm.get("value") is None:
+        return str(label)
+    unit = f" {alarm['unit']}" if alarm.get("unit") else ""
+    text = f"{label} reached {alarm['value']}{unit}"
+    if alarm.get("limit") is not None:
+        text += f" (limit {alarm['limit']}{unit})"
+    return text
+
+
+def _refuse_if_alarm() -> Optional[str]:
+    """An error reply when the receiver has a latched alarm; None when the output may go on."""
+    if _reporter is None:
+        return None
+    alarm = _reporter.latched_alarm()
+    if alarm is None:
+        return None
+    return _reply({
+        "error": (f"Interlock alarm latched: {_describe_alarm(alarm)}. "
+                  "The output stays off until the alarm is cleared at the receiver."),
+        "alarm": alarm,
+    })
+
+
+def _report(**state):
+    if _reporter is not None:
+        _reporter.update(**state)
+        _reporter.report()
+
+
+def _start_reporting(psu: DPS150) -> Optional[dict]:
+    """Start reporting to the interlock receiver, from the output state read at connect."""
+    global _reporter
+    url = interlock_url_from_env()
+    if url is None:
+        return None
+    reporter = InterlockReporter(url, psu.output_off, interval=INTERLOCK_INTERVAL, limits=psu.limits)
+    try:
+        state = psu.read_state()
+    except Exception as e:      # the supply is connected; the receiver just gets no state yet
+        state = None
+        error = str(e)
+    else:
+        error = None
+    if state:
+        reporter.update(on=state["output_on"], v=state["output_voltage"],
+                        i=state["output_current"])
+    psu.start_telemetry(reporter.on_telemetry)
+    reporter.report()
+    reporter.start()
+    _reporter = reporter
+    out = {"url": url, "reached": reporter.reached}
+    if error:
+        out["error"] = f"first state read failed ({error}); the receiver gets the state after read_state or an output change"
+    return out
+
+
+def _sweep_guard():
+    """Sweep callback: False (stop) once the interlock switches the output off during this sweep."""
+    reporter = _reporter
+    if reporter is None:
+        return None
+    start = reporter.cuts
+    return lambda *_: reporter.cuts == start
 
 
 # ---------------------------------------------------------------------------
@@ -80,14 +194,16 @@ def connect(port: str) -> str:
     psu = DPS150(port)
     psu.connect()
     _psu = psu
+    interlock = _start_reporting(psu)
 
-    return json.dumps({
+    return _reply({
         "status": "connected",
         "model": psu.model,
         "firmware": psu.firmware_version,
         "hardware": psu.hardware_version,
         "max_voltage": _fmt(psu.max_voltage, 1),
         "max_current": _fmt(psu.max_current, 1),
+        "interlock": interlock,
     })
 
 
@@ -98,12 +214,17 @@ def disconnect() -> str:
     Turns the output OFF before closing the session. Safe to call even if
     the output is already off.
     """
-    global _psu
+    global _psu, _reporter
     if _psu is None:
         return json.dumps({"status": "already disconnected"})
 
+    reporter, _reporter = _reporter, None
+    if reporter is not None:
+        reporter.stop()
     _psu.disconnect()
     _psu = None
+    if reporter is not None:
+        reporter.finish()
     return json.dumps({"status": "disconnected", "output": "off"})
 
 
@@ -119,7 +240,10 @@ def read_state() -> str:
     psu = _require_connection()
     state = psu.read_state()
     if state is None:
-        return json.dumps({"error": "Failed to read state from device"})
+        return _reply({"error": "Failed to read state from device"})
+    if _reporter is not None:
+        _reporter.update(on=state["output_on"], v=state["output_voltage"],
+                         i=state["output_current"])
 
     # Round floats for readability
     for key in ["input_voltage", "voltage_setpoint", "output_voltage",
@@ -143,7 +267,7 @@ def read_state() -> str:
         p["voltage"] = _fmt(p["voltage"], 2)
         p["current"] = _fmt(p["current"], 3)
 
-    return json.dumps(state)
+    return _reply(state)
 
 
 @mcp.tool()
@@ -159,7 +283,7 @@ def set_voltage(volts: float) -> str:
     """
     psu = _require_connection()
     psu.set_voltage(volts)
-    return json.dumps({"status": "ok", "voltage_setpoint": _fmt(volts, 3)})
+    return _reply({"status": "ok", "voltage_setpoint": _fmt(volts, 3)})
 
 
 @mcp.tool()
@@ -175,7 +299,7 @@ def set_current(amps: float) -> str:
     """
     psu = _require_connection()
     psu.set_current(amps)
-    return json.dumps({"status": "ok", "current_setpoint": _fmt(amps, 3)})
+    return _reply({"status": "ok", "current_setpoint": _fmt(amps, 3)})
 
 
 @mcp.tool()
@@ -190,8 +314,13 @@ def set_output(volts: float, amps: float) -> str:
         amps: Desired current limit in amps.
     """
     psu = _require_connection()
+    refused = _refuse_if_alarm()
+    if refused:
+        return refused
+    earlier = _take_cut()
     psu.set_output(volts, amps)
-    return json.dumps({
+    _report(on=True)
+    return _reply(earlier=earlier, obj={
         "status": "ok",
         "output": "on",
         "voltage_setpoint": _fmt(volts, 3),
@@ -207,8 +336,13 @@ def output_on() -> str:
     voltage and current setpoints are currently configured.
     """
     psu = _require_connection()
+    refused = _refuse_if_alarm()
+    if refused:
+        return refused
+    earlier = _take_cut()
     psu.output_on()
-    return json.dumps({"status": "ok", "output": "on"})
+    _report(on=True)
+    return _reply({"status": "ok", "output": "on"}, earlier)
 
 
 @mcp.tool()
@@ -220,7 +354,8 @@ def output_off() -> str:
     """
     psu = _require_connection()
     psu.output_off()
-    return json.dumps({"status": "ok", "output": "off"})
+    _report(on=False)
+    return _reply({"status": "ok", "output": "off"})
 
 
 @mcp.tool()
@@ -236,7 +371,7 @@ def set_ovp(volts: float) -> str:
     """
     psu = _require_connection()
     psu.set_ovp(volts)
-    return json.dumps({"status": "ok", "ovp": _fmt(volts, 2)})
+    return _reply({"status": "ok", "ovp": _fmt(volts, 2)})
 
 
 @mcp.tool()
@@ -252,7 +387,7 @@ def set_ocp(amps: float) -> str:
     """
     psu = _require_connection()
     psu.set_ocp(amps)
-    return json.dumps({"status": "ok", "ocp": _fmt(amps, 3)})
+    return _reply({"status": "ok", "ocp": _fmt(amps, 3)})
 
 
 @mcp.tool()
@@ -268,7 +403,7 @@ def set_opp(watts: float) -> str:
     """
     psu = _require_connection()
     psu.set_opp(watts)
-    return json.dumps({"status": "ok", "opp": _fmt(watts, 2)})
+    return _reply({"status": "ok", "opp": _fmt(watts, 2)})
 
 
 @mcp.tool()
@@ -298,12 +433,21 @@ def sweep_voltage(
         JSON with a list of readings at each step.
     """
     psu = _require_connection()
-    results = psu.sweep_voltage(start_v, stop_v, step_v, hold_s, current_limit)
+    refused = _refuse_if_alarm()
+    if refused:
+        return refused
+    earlier = _take_cut()
+    _report(on=True)
+    try:
+        results = psu.sweep_voltage(start_v, stop_v, step_v, hold_s, current_limit,
+                                    callback=_sweep_guard())
+    finally:
+        _report(on=False)
     for r in results:
         r["voltage"] = _fmt(r["voltage"])
         r["current"] = _fmt(r["current"])
         r["power"] = _fmt(r["power"])
-    return json.dumps({"status": "ok", "output": "off", "readings": results})
+    return _reply({"status": "ok", "output": "off", "readings": results}, earlier)
 
 
 @mcp.tool()
@@ -333,12 +477,21 @@ def sweep_current(
         JSON with a list of readings at each step.
     """
     psu = _require_connection()
-    results = psu.sweep_current(start_a, stop_a, step_a, hold_s, voltage)
+    refused = _refuse_if_alarm()
+    if refused:
+        return refused
+    earlier = _take_cut()
+    _report(on=True)
+    try:
+        results = psu.sweep_current(start_a, stop_a, step_a, hold_s, voltage,
+                                    callback=_sweep_guard())
+    finally:
+        _report(on=False)
     for r in results:
         r["voltage"] = _fmt(r["voltage"])
         r["current"] = _fmt(r["current"])
         r["power"] = _fmt(r["power"])
-    return json.dumps({"status": "ok", "output": "off", "readings": results})
+    return _reply({"status": "ok", "output": "off", "readings": results}, earlier)
 
 
 # ---------------------------------------------------------------------------

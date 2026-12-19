@@ -31,7 +31,7 @@ Repository = "https://github.com/nasheed-x/dps150_api"
 dps150 = "dps150:_cli"
 
 [tool.setuptools]
-py-modules = ["dps150", "dps150_mcp"]
+py-modules = ["dps150", "dps150_mcp", "dps150_interlock"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

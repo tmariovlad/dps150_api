@@ -140,3 +140,10 @@ def mock_psu(fake_state_packet):
     psu._send_and_recv = MagicMock(side_effect=fake_send_and_recv)
 
     return psu
+
+
+@pytest.fixture(autouse=True)
+def no_real_interlock(monkeypatch):
+    """No test reports to a real interlock receiver (it would see a fake supply state).
+    A test that wants reporting points DPS150_INTERLOCK_URL at tests/fake_receiver.py."""
+    monkeypatch.setenv("DPS150_INTERLOCK_URL", "")
