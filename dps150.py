@@ -149,7 +149,11 @@ class DPS150:
         self._telemetry_thread: Optional[threading.Thread] = None
         self._telemetry_stop = threading.Event()
         self._telemetry_callback: Optional[Callable] = None
-        self._telemetry_lock = threading.Lock()
+        # One lock for the port: a command holds it from its write to the
+        # last read of its answer, so the telemetry thread cannot take the
+        # answer. Re-entrant because read_state() wraps _send_and_recv().
+        self._io_lock = threading.RLock()
+        self._telemetry_lock = self._io_lock
 
     # -- Properties ----------------------------------------------------------
 
@@ -188,8 +192,9 @@ class DPS150:
     def _send(self, command: int, register: int, data: bytes = b""):
         """Send a packet and wait the inter-command delay."""
         pkt = build_packet(HEADER_TX, command, register, data)
-        self._ser.write(pkt)
-        time.sleep(CMD_DELAY)
+        with self._io_lock:
+            self._ser.write(pkt)
+            time.sleep(CMD_DELAY)
 
     def _drain(self) -> bytes:
         """Read all available bytes from the serial buffer."""
@@ -201,10 +206,31 @@ class DPS150:
                        wait: float = 0.2) -> bytes:
         """Send a packet, wait, then read the response buffer."""
         pkt = build_packet(HEADER_TX, command, register, data)
-        self._ser.write(pkt)
-        time.sleep(wait)
-        resp = self._ser.read(self._ser.in_waiting or 256)
+        with self._io_lock:
+            self._ser.write(pkt)
+            time.sleep(wait)
+            resp = self._ser.read(self._ser.in_waiting or 256)
+        self._dispatch_telemetry(parse_responses(resp), register)
         return resp
+
+    def _dispatch_telemetry(self, packets, register: int):
+        """Hand the telemetry pushed during a command's wait to the callback.
+
+        Those bytes were read with the answer, so the telemetry thread never
+        sees them; an output or protection change would otherwise be lost.
+        """
+        callback = self._telemetry_callback
+        if callback is None:
+            return
+        for pkt in packets:
+            if len(pkt) < 5 or pkt[2] == register:
+                continue
+            parsed = self._parse_telemetry_packet(pkt)
+            if parsed:
+                try:
+                    callback(parsed)
+                except Exception:
+                    pass
 
     def _find_response(self, buf: bytes, register: int) -> Optional[bytes]:
         """Find the first response packet matching a register in a buffer."""
@@ -316,13 +342,17 @@ class DPS150:
         Returns a dict with all 40 fields parsed from the 139-byte payload,
         or None if the read fails.
         """
-        resp = self._send_and_recv(CMD_READ, REG_ALL, b"\x00", wait=1.0)
+        with self._io_lock:
+            resp = self._send_and_recv(CMD_READ, REG_ALL, b"\x00", wait=1.0)
 
-        # The full dump is large; collect any additional bytes
-        time.sleep(0.3)
-        extra = self._ser.read(self._ser.in_waiting or 0)
-        if extra:
-            resp = resp + extra
+            # The full dump is large; collect any additional bytes
+            time.sleep(0.3)
+            extra = self._ser.read(self._ser.in_waiting or 0)
+            if extra:
+                # packets complete in the first read were dispatched there
+                seen = len(parse_responses(resp))
+                resp = resp + extra
+                self._dispatch_telemetry(parse_responses(resp)[seen:], REG_ALL)
 
         pkt = self._find_response(resp, REG_ALL)
         if not pkt or len(pkt) < 20:
