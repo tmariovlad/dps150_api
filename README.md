@@ -14,7 +14,7 @@ Based on [nasheed-x/dps150_api](https://github.com/nasheed-x/dps150_api) by Nash
 | `dps150_mcp.py` | MCP server — exposes the library as tools for Claude Code, Codex, Cursor, Amp, etc. |
 | `dps150_interlock.py` | Optional safety interlock: reports the supply state to an HTTP receiver and switches the output off on its alarm (off unless `DPS150_INTERLOCK_URL` is set) |
 | `PROTOCOL.md` | Full protocol specification reverse-engineered from the official FNIRSI Windows app |
-| `tests/` | 127 pytest tests covering protocol, library, interlock, and MCP layer — all serial I/O mocked, no device needed |
+| `tests/` | 136 pytest tests covering protocol, library, interlock, and MCP layer — all serial I/O mocked, no device needed |
 
 ## Requirements
 
@@ -221,7 +221,7 @@ and check the output after it.
 
 ## Tests
 
-127 tests covering protocol encoding (against PROTOCOL.md examples), validation, state parsing, telemetry, the serial I/O lock, the interlock, and the MCP tool layer. All serial I/O is mocked — no device needed.
+136 tests covering protocol encoding (against PROTOCOL.md examples), validation, state parsing, telemetry, the serial I/O lock, the interlock, and the MCP tool layer. All serial I/O is mocked — no device needed.
 
 ```bash
 just test
