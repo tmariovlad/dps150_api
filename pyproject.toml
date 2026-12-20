@@ -25,7 +25,7 @@ mcp = ["fastmcp"]
 dev = ["pytest"]
 
 [project.urls]
-Repository = "https://github.com/tmariovlad/dps150"
+Repository = "https://github.com/tmariovlad/dps150_api"
 Upstream = "https://github.com/nasheed-x/dps150_api"
 
 [project.scripts]
